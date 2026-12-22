@@ -83,13 +83,21 @@ struct GitPipeline {
 
     // MARK: - Local state
 
+    /// Compared with HEAD, not the index: a commit that failed after
+    /// `git add` leaves the edit staged, and it must still show up here.
     func keymapDiff() async -> String {
-        let result = await git(["diff", "--no-color", "--"] + Self.managedPaths)
+        let result = await git(["diff", "--no-color", "HEAD", "--"] + Self.managedPaths)
         return result.ok ? result.stdout : result.display
     }
 
     func restoreKeymap() async -> CommandResult {
-        await git(["restore", "--"] + Self.managedPaths)
+        await git(["restore", "--source=HEAD", "--staged", "--worktree", "--"] + Self.managedPaths)
+    }
+
+    /// Keymap commits that exist only here (a push that failed).
+    func hasUnpushedCommits() async -> Bool {
+        let result = await git(["rev-list", "--count", "@{upstream}..HEAD", "--"] + Self.managedPaths)
+        return result.ok && (Int(result.stdout) ?? 0) > 0
     }
 
     /// Dirt outside the files we manage (warn before committing).
@@ -110,17 +118,40 @@ struct GitPipeline {
 
     // MARK: - Commit & push
 
-    func commitAndPush(message: String) async -> [CommandResult] {
-        var results: [CommandResult] = []
-        let add = await git(["add", "--"] + Self.managedPaths)
-        results.append(add)
-        guard add.ok else { return results }
-        let commit = await git(Self.commitArguments(message: message))
-        results.append(commit)
-        guard commit.ok else { return results }
-        let push = await git("push")
-        results.append(push)
-        return results
+    struct PushOutcome {
+        var log: [CommandResult] = []
+        var pushed = false
+    }
+
+    /// Commit the managed files and push. The remote is often ahead (draw.yml
+    /// commits the SVG there, pull requests are merged on GitHub), so a
+    /// refused push is retried once on top of the remote branch. Safe to call
+    /// again after a failure: an edit that is already committed is only pushed.
+    func commitAndPush(message: String) async -> PushOutcome {
+        var outcome = PushOutcome()
+        func step(_ args: [String]) async -> Bool {
+            let result = await git(args)
+            outcome.log.append(result)
+            return result.ok
+        }
+
+        guard await step(["add", "--"] + Self.managedPaths) else { return outcome }
+        let nothingStaged = await git(["diff", "--cached", "--quiet", "--"] + Self.managedPaths).ok
+        if !nothingStaged {
+            guard await step(Self.commitArguments(message: message)) else { return outcome }
+        }
+        if await step(["push"]) {
+            outcome.pushed = true
+            return outcome
+        }
+        guard await step(["pull", "--rebase", "--autostash"]) else {
+            // A conflict leaves the rebase half done: go back to our commit.
+            // Fails harmlessly when the pull never got that far (no network).
+            _ = await git(["rebase", "--abort"])
+            return outcome
+        }
+        outcome.pushed = await step(["push"])
+        return outcome
     }
 
     /// `git commit` limited to the managed files. Without the pathspec, git

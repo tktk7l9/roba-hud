@@ -99,6 +99,8 @@ final class HUDStore {
     var editingPosition: Int?
     /// Uncommitted keymap diff (nil = clean).
     var gitDiff: String?
+    /// The keymap is committed here but the push did not go through.
+    var hasUnpushedCommits = false
     var showDiffDetail = false
     var editError: String?
     /// Human summaries of edits since the last commit (→ commit message).
@@ -331,6 +333,7 @@ final class HUDStore {
     func refreshDiff() async {
         let diff = await pipeline.keymapDiff()
         gitDiff = diff.isEmpty ? nil : diff
+        hasUnpushedCommits = await pipeline.hasUnpushedCommits()
         if gitDiff == nil { editSummaries = [] }
     }
 
@@ -412,9 +415,10 @@ final class HUDStore {
 
         regenerateCheatsheet(announce: false)   // keep CHEATSHEET in the same commit
         pipelineState = .running("commit & push 中")
-        let results = await pipeline.commitAndPush(message: commitMessage())
-        pipelineLog += results.map(\.display)
-        guard results.count == 3, results.allSatisfy(\.ok) else {
+        let outcome = await pipeline.commitAndPush(message: commitMessage())
+        pipelineLog += outcome.log.map(\.display)
+        await refreshDiff()
+        guard outcome.pushed else {
             pipelineState = .failed("git 失敗（ログ参照）")
             return
         }
@@ -422,7 +426,6 @@ final class HUDStore {
             pipelineState = .failed("HEAD の取得に失敗しました")
             return
         }
-        await refreshDiff()
 
         pipelineState = .running("GitHub Actions のビルド待ち")
         for _ in 0..<80 {                       // give up after 80 × 15s ≈ 20 min

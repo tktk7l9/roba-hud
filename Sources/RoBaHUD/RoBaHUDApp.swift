@@ -143,7 +143,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     /// Show the HUD only while roBa is connected *and* this Mac is the
-    /// active BT profile; hide it otherwise. Manual show/hide (⌥⌘K, close
+    /// active BT profile; hide it otherwise. Manual show/hide (⌘⇧K, close
     /// button) still works meanwhile, but a state transition always wins.
     ///
     /// roBa keeps its BLE link (both HID and the battery GATT connection)

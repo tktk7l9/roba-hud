@@ -164,8 +164,8 @@ struct InferenceEngine {
             lastMotion = now
         case .scroll:
             lastScroll = now
-        case .connection:
-            break
+        case .connection(let up):
+            if !up { releaseAll() }
         }
         commitExpiredPendingMods(at: now)
         refreshDisplayed(at: now)
@@ -184,6 +184,18 @@ struct InferenceEngine {
             keyLayer = 0
         }
         refreshDisplayed(at: now)
+    }
+
+    /// The link dropped: the releases of whatever was held will never arrive,
+    /// so forget it. Otherwise a layer marker keeps its layer displayed (and
+    /// `needsTick` stays true) until that same key is pressed again.
+    private mutating func releaseAll() {
+        attributions.removeAll()
+        downMods.removeAll()
+        pendingMods.removeAll()
+        markerDowns.removeAll()
+        keyLayer = 0
+        keyEvidenceUntil = nil
     }
 
     // MARK: - Keys

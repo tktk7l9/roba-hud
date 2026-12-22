@@ -143,6 +143,23 @@ struct BatteryHistory: Codable, Equatable {
         }
     }
 
+    /// `series` for drawing. A sample exists only where a level changed, so a
+    /// short window often holds one or none and no line could be drawn. The
+    /// level at the start of the window is carried in from before it, and the
+    /// latest one is drawn up to `now`.
+    func chartSeries(role: BatteryRole, days: Double, now: Date) -> [(at: Date, level: Int)] {
+        let cutoff = now.addingTimeInterval(-days * 86400)
+        var points = series(role: role, days: days, now: now)
+        if let before = samples.last(where: { $0.at < cutoff && $0.levels[role.key] != nil }),
+           let level = before.levels[role.key] {
+            points.insert((at: cutoff, level: level), at: 0)
+        }
+        if let last = points.last, last.at < now {
+            points.append((at: now, level: last.level))
+        }
+        return points
+    }
+
     /// Roles that ever appear in the retained window (central first).
     var knownRoles: [BatteryRole] {
         var keys = Set<String>()
