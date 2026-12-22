@@ -23,8 +23,13 @@ final class FileWatcher {
     private func open() {
         fd = Darwin.open(url.path, O_EVTONLY)
         guard fd >= 0 else {
-            // File missing right now (e.g. mid-rename): retry shortly.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.open() }
+            // File missing right now (e.g. mid-rename): retry shortly. Its new
+            // content was never announced, so report it once it is back.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self else { return }
+                self.open()
+                if self.fd >= 0 { self.fire() }
+            }
             return
         }
         let source = DispatchSource.makeFileSystemObjectSource(

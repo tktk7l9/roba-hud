@@ -163,7 +163,7 @@ struct BatterySheet: View {
         } else {
             Chart {
                 ForEach(roles, id: \.key) { role in
-                    ForEach(battery.history.series(role: role, days: rangeDays, now: now), id: \.at) { point in
+                    ForEach(battery.history.chartSeries(role: role, days: rangeDays, now: now), id: \.at) { point in
                         LineMark(
                             x: .value("時刻", point.at),
                             y: .value("残量", point.level),

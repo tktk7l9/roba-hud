@@ -39,6 +39,7 @@ enum SelfTest {
         testProfileMarker()
         testEditor()
         testGHRunParsing()
+        testGitPipeline()
         testBatteryModel()
         testBatteryForecast()
         testCheatsheetGenerator()
@@ -626,6 +627,112 @@ enum SelfTest {
                     "commit argv ends with a pathspec of the managed files only")
     }
 
+    // MARK: - git pipeline (real git against temporary repositories)
+
+    private final class ResultBox<T>: @unchecked Sendable {
+        var value: T?
+    }
+
+    /// Runs an async operation to completion from this synchronous runner.
+    private static func wait<T>(_ operation: @escaping @Sendable () async -> T) -> T {
+        let box = ResultBox<T>()
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            box.value = await operation()
+            done.signal()
+        }
+        done.wait()
+        return box.value!
+    }
+
+    private static func testGitPipeline() {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("roba-hud-git-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let remote = root.appendingPathComponent("remote.git").path
+        let mine = root.appendingPathComponent("mine").path
+        let other = root.appendingPathComponent("other").path
+        let keymap = GitPipeline.keymapRelPath
+
+        @discardableResult
+        func git(_ args: String...) -> String {
+            let argv = ["git"] + args
+            let result = wait { await ExternalTool.run(argv) }
+            expect(result.ok, "\(result.display)")
+            return result.stdout
+        }
+        func write(_ text: String, to path: String, in repo: String) {
+            let url = URL(fileURLWithPath: repo).appendingPathComponent(path)
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                     withIntermediateDirectories: true)
+            do { try Data(text.utf8).write(to: url) } catch { expect(false, "write \(path): \(error)") }
+        }
+        func read(_ path: String, in repo: String) -> String? {
+            try? String(contentsOf: URL(fileURLWithPath: repo).appendingPathComponent(path), encoding: .utf8)
+        }
+        func clone(to path: String) {
+            git("clone", "-q", remote, path)
+            git("-C", path, "config", "user.name", "Selftest")
+            git("-C", path, "config", "user.email", "selftest@example.com")
+            git("-C", path, "config", "commit.gpgsign", "false")
+        }
+
+        git("init", "-q", "--bare", remote)
+        git("-C", remote, "symbolic-ref", "HEAD", "refs/heads/main")
+        clone(to: mine)
+        git("-C", mine, "checkout", "-q", "-B", "main")
+        write("a\n", to: keymap, in: mine)
+        write("sheet\n", to: GitPipeline.cheatsheetRelPath, in: mine)
+        write("notes\n", to: "notes.txt", in: mine)
+        git("-C", mine, "add", "-A")
+        git("-C", mine, "commit", "-q", "-m", "start")
+        git("-C", mine, "push", "-q", "-u", "origin", "main")
+        clone(to: other)
+        let pipeline = GitPipeline(repoPath: mine)
+
+        // The remote moved on (draw.yml commits the SVG there): the edit still
+        // gets out, on top of it, and unrelated work in progress is untouched.
+        write("<svg/>\n", to: "drawing.svg", in: other)
+        git("-C", other, "add", "-A")
+        git("-C", other, "commit", "-q", "-m", "[Draw]")
+        git("-C", other, "push", "-q")
+        write("b\n", to: keymap, in: mine)
+        write("notes in progress\n", to: "notes.txt", in: mine)
+        let first = wait { await pipeline.commitAndPush(message: "keymap: b") }
+        expect(first.pushed, "push succeeds although the remote was ahead")
+        expectEqual(git("-C", remote, "show", "main:\(keymap)"), "b", "the edit reached the remote")
+        expectEqual(git("-C", remote, "show", "main:drawing.svg"), "<svg/>", "the remote commit is kept")
+        expectEqual(read("notes.txt", in: mine), "notes in progress\n", "unrelated edit survives the rebase")
+        expectEqual(wait { await pipeline.unrelatedChanges() }.count, 1, "unrelated edit stays uncommitted")
+        expectEqual(wait { await pipeline.keymapDiff() }, "", "nothing left to commit")
+        expect(!wait { await pipeline.hasUnpushedCommits() }, "nothing left to push")
+
+        // Both sides changed the same key: no push, our edit stays as it was,
+        // and trying again does not commit it twice.
+        git("-C", other, "pull", "-q", "--rebase")
+        write("theirs\n", to: keymap, in: other)
+        git("-C", other, "commit", "-q", "-a", "-m", "their edit")
+        git("-C", other, "push", "-q")
+        write("ours\n", to: keymap, in: mine)
+        for attempt in 1...2 {
+            let outcome = wait { await pipeline.commitAndPush(message: "keymap: ours") }
+            expect(!outcome.pushed, "a conflicting edit is not pushed (attempt \(attempt))")
+            expectEqual(read(keymap, in: mine), "ours\n", "our edit is still on disk (attempt \(attempt))")
+            expectEqual(git("-C", mine, "rev-list", "--count", "origin/main..HEAD"), "1",
+                        "committed exactly once (attempt \(attempt))")
+        }
+        expect(wait { await pipeline.hasUnpushedCommits() }, "the unpushed commit is reported")
+
+        // A commit that failed after `git add` leaves the edit staged: it must
+        // still show as a change and be revertible.
+        write("staged\n", to: keymap, in: mine)
+        git("-C", mine, "add", "-A", "--", keymap)
+        expect(!wait { await pipeline.keymapDiff() }.isEmpty, "a staged edit still shows in the diff")
+        expect(wait { await pipeline.restoreKeymap() }.ok, "restore succeeds")
+        expectEqual(read(keymap, in: mine), "ours\n", "a staged edit is reverted to the last commit")
+    }
+
     // MARK: - Battery model
 
     private static func testBatteryModel() {
@@ -674,6 +781,18 @@ enum SelfTest {
         expectEqual(history.series(role: .peripheral(0), days: 1, now: at(3600)).map(\.level), [70],
                     "peripheral series only where present")
         expectEqual(history.knownRoles, [.central, .peripheral(0)], "known roles central-first")
+
+        // Chart: the window starts with the level carried in and ends now.
+        let day: TimeInterval = 86400
+        let quiet = history.chartSeries(role: .central, days: 1, now: at(3 * day))
+        expectEqual(quiet.map(\.level), [80, 80], "no change inside the window still draws a line")
+        expectEqual(quiet.map(\.at), [at(2 * day), at(3 * day)], "the line spans the whole window")
+        let recent = history.chartSeries(role: .central, days: 1, now: at(day + 1800))
+        expectEqual(recent.map(\.level), [90, 80, 80], "carried in, changed, up to now")
+        expectEqual(history.chartSeries(role: .central, days: 1, now: at(3600)).map(\.level), [90, 80],
+                    "nothing added when the last change is now")
+        expectEqual(history.chartSeries(role: .peripheral(1), days: 1, now: at(3600)).count, 0,
+                    "unknown role draws nothing")
 
         // Codable round-trip.
         if let data = try? JSONEncoder().encode(history),
@@ -1100,6 +1219,22 @@ enum SelfTest {
         e2.handle(.key(page: 7, usage: 0x5F, down: false), at: at(0.1))
         e2.handle(.connection(false), at: at(9))                        // evidence long expired
         expectEqual(e2.displayed, 0, "stale key evidence falls through to BASE")
+
+        // The link drops while a layer, a modifier and a key are held: their
+        // releases never arrive, so nothing may stay lit or keep ticking.
+        e2 = InferenceEngine(keymap: keymap)
+        e2.handle(.key(page: 7, usage: 0x71, down: true), at: at(0))    // marker → L2
+        e2.handle(.key(page: 7, usage: 0xE0, down: true), at: at(0))
+        e2.tick(at: at(0.05))
+        e2.handle(.key(page: 7, usage: 0x5F, down: true), at: at(0.1))
+        expectEqual(e2.displayed, 2, "layer held before the link drops")
+        e2.handle(.connection(false), at: at(0.2))
+        expectEqual(e2.displayed, 0, "disconnect returns to BASE")
+        expectEqual(e2.highlighted, [], "disconnect clears the highlights")
+        expect(!e2.needsTick, "disconnect stops the decay timer")
+        e2.handle(.connection(true), at: at(5))
+        e2.handle(.key(page: 7, usage: 0x04, down: true), at: at(5))
+        expectEqual(e2.lastKeyEvent?.mods, [], "a modifier held before the drop is not chorded later")
 
         // Parser: child-node fallthrough when a brace never closes in range,
         // and bindings-keyword guards.

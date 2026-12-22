@@ -45,6 +45,8 @@ struct HUDView: View {
             }
             if store.gitDiff != nil {
                 diffBar
+            } else if store.hasUnpushedCommits {
+                unpushedBar
             }
             if store.pipelineState != .idle {
                 pipelineRow
@@ -125,6 +127,22 @@ struct HUDView: View {
                 .padding(4)
                 .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 4))
             }
+        }
+        .padding(6)
+        .background(Color.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+        .padding(.horizontal, 10)
+    }
+
+    /// Without this a failed push had no way forward here: the edit is
+    /// committed, so the diff bar and its button are gone.
+    private var unpushedBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.up.circle.fill").foregroundStyle(.yellow)
+            Text("push していないキーマップのコミットがあります").font(.system(size: 11))
+            Spacer()
+            Button("Push") { store.commitAndPush() }
+                .font(.system(size: 10, weight: .semibold))
+                .disabled(store.pipelineState.isRunning)
         }
         .padding(6)
         .background(Color.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
